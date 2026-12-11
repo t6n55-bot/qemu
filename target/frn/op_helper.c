@@ -2705,7 +2705,7 @@ static void frn_interp_one(CPUFRNState *env)
                 pc==0x1043986au?"SET  ":"CLEAR", ad, mk); }
     }
     if ((pc == 0x104398acu || pc == 0x104398c0u) && getenv("FRN_DUMP_TF")) {
-        static int nn; if (nn++ < 60) {
+        static int nn; if (nn++ < 100000) {
             uint32_t o = env->regs[4];
             uint32_t bp = cpu_ldl_be_data(env, o+0x10);
             uint32_t mask = cpu_ldub_data(env, o+0x1c);
