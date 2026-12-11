@@ -19,6 +19,13 @@
 #include "k10d_flash.h"
 #include "k10d_imgproc.h"
 #include "system/runstate.h"
+/* FRN_GPIO107 level, changeable at run time by the FRN_INPUT action gpio107=HEX. */
+static int frn_gpio107_g = -2;
+static int frn_gpio107_level(void)
+{
+    if (frn_gpio107_g == -2) { const char *e = getenv("FRN_GPIO107"); frn_gpio107_g = e ? (int)strtol(e, NULL, 16) : 0x80; }
+    return frn_gpio107_g;
+}
 
 /* Direct host access to the board's plain-RAM regions (hw/frn/k10d.c sets these). The
  * interpreter runs every guest instruction through helpers, and QEMU's softmmu lookup for
@@ -1268,8 +1275,7 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
      * With it asserted, every companion status update sends the mode controller to mode 0
      * (rear display off) instead of passing keys to the UI. 0x40 is left asserted (with it
      * released the key messages are not processed); 0x20 unknown. FRN_GPIO107=0 = old behaviour. */
-    if (a == 0x50000107u) { static int g = -2;
-        if (g == -2) { const char *e = getenv("FRN_GPIO107"); g = e ? (int)strtol(e, NULL, 16) : 0x80; }
+    if (a == 0x50000107u) { int g = frn_gpio107_level();
         if (g) return cpu_ldub_data(e, a) | (uint32_t)g; }
     if (a == 0x50000106u) { frn_spi_init();
         if (frn_spi_on) { uint32_t b = cpu_ldub_data(e, a);
@@ -2211,7 +2217,7 @@ static void frn_input_init(void)
         } else { fprintf(stderr, "[input] bad trigger '%s'\n", st); exit(2); }
         if (strncmp(x->act, "key=", 4) && strncmp(x->act, "down=", 5) && strncmp(x->act, "up=", 3)
             && strcmp(x->act, "pause") && strcmp(x->act, "exit")
-            && strcmp(x->act, "mark")) { fprintf(stderr, "[input] bad action '%s'\n", x->act); exit(2); }
+            && strcmp(x->act, "mark") && strncmp(x->act, "gpio107=", 8)) { fprintf(stderr, "[input] bad action '%s'\n", x->act); exit(2); }
         frn_in_n++;
     }
     g_free(buf);
@@ -2250,6 +2256,8 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
         if (!k10d_key_inject(k, dn)) { fprintf(stderr, "[input] unknown key '%s'\n", k); exit(2); }
     } else if (!strcmp(x->act, "pause")) {
         qemu_system_vmstop_request_prepare(); qemu_system_vmstop_request(RUN_STATE_PAUSED);
+    } else if (!strncmp(x->act, "gpio107=", 8)) {
+        frn_gpio107_level(); frn_gpio107_g = (int)strtol(x->act + 8, NULL, 16);
     } else if (!strcmp(x->act, "exit")) {
         etr_flush(); fflush(NULL); exit(0);
     }
