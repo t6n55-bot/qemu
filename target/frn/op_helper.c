@@ -1154,6 +1154,10 @@ static inline void wr8(CPUFRNState *e, uint32_t a, uint32_t v)
             k10d_cpucom_tx(v & 0xff);
             if (getenv("FRN_SPI_LOG")) fprintf(frn_tr_out ? frn_tr_out : stderr,
                 "[spi] TX byte[%d]=0x%02x pc=0x%08x\n", frn_spi_txlen - 1, v & 0xff, e->pc);
+        } else if (frn_spi_on) {
+            /* past the 64-byte record: still hand every byte to the companion model
+             * (the control-CPU flash window sends 0x2000-byte transactions) */
+            k10d_cpucom_tx(v & 0xff);
         }
     } else if (a == 0x61) {
         /* Debug UART TX data reg: capture the firmware's serial output so boot
@@ -1835,6 +1839,29 @@ static void frn_interp_one(CPUFRNState *env)
     }
     frn_snapshot(env);
     uint32_t pc = env->pc;
+    /* FRN_FAST_SUM=1 (test aid): the mode-1 updater word-sums each 8 MB image section
+     * (FUN_1046869c 0x1046869c, returns 1 when the sum is 0); this interpreter needs minutes for
+     * that. Skip it: return 1 at once. Changes the emulated firmware's behaviour: only valid for
+     * images whose sums are known good (FWDC162B.BIN passes: word sum 0). */
+    { static int fs = -1; if (fs < 0) fs = getenv("FRN_FAST_SUM") != NULL;
+      if (fs && pc == 0x1046869c && !env->delay_armed) { env->regs[4] = 1; env->pc = env->rp; return; } }
+    /* FRN_DSP_N_GATE: arm the companion's 'N' reply while the mode-1 updater's query
+     * poll_and_query_object_state 0x104688b8 runs (entry -> its return address). */
+    { static int ng = -1; static uint32_t ret; static int armed;
+      if (ng < 0) ng = getenv("FRN_DSP_N_GATE") != NULL;
+      if (ng && !env->delay_armed) {
+          extern void k10d_cpucom_n_arm(int on);
+          if (pc == 0x104688b8) { ret = env->rp; armed = 1; k10d_cpucom_n_arm(1); }
+          else if (armed && pc == ret) { armed = 0; k10d_cpucom_n_arm(0); }
+      } }
+    /* FRN_CPU_FLASH: arm the control-CPU flash read-back (k10d_cpucom.c) at the entry of
+     * read_bytes_via_transfer_loop 0x10465e16 when it is asked for command 0xf0 (r5). */
+    { static int cf = -1;
+      if (cf < 0) cf = getenv("FRN_CPU_FLASH") != NULL;
+      if (cf && !env->delay_armed && pc == 0x10465e16 && (r[5] & 0xff) == 0xf0) {
+          extern void k10d_cpucom_cf_arm_read(void);
+          k10d_cpucom_cf_arm_read();
+      } }
     /* FRN_POKE=pc:reg:val[,pc:reg:val...] — force register `reg` to `val` just BEFORE the
      * instruction at `pc` executes. Used to prove whether a specific register value is
      * load-bearing (e.g. simulate a recompiled callee's lost live-out in the stock firmware). */
@@ -1859,6 +1886,25 @@ static void frn_interp_one(CPUFRNState *env)
     k10d_cpucom_tick();                               /* timed companion-CPU messages */
     k10d_flash_tick();                                /* deferred flash image save */
     frn_hist_tick(pc);
+    /* FRN_WILD=1 (diagnostic): keep the last 512 instruction-boundary pcs (+ SP = r15, rp) and
+     * dump them once when pc leaves the known code ranges (flash 0x10000000-0x107fffff, RAM
+     * flasher/erase stubs 0x80000000-0x80001fff). Finds where a runaway jump came from. */
+    { static int wl = -1; static uint32_t ring[512][3]; static unsigned rn; static int dumped;
+      if (wl < 0) wl = getenv("FRN_WILD") != NULL;
+      if (wl && !env->delay_armed) {
+          int ok = (pc >= 0x10000000u && pc < 0x10800000u) || (pc >= 0x80000000u && pc < 0x80002000u);
+          if (!ok && !dumped) {
+              dumped = 1;
+              fprintf(stderr, "[wild] pc %08x sp %08x rp %08x left code; last %u boundaries:\n", pc, r[15], env->rp, rn < 512 ? rn : 512);
+              for (unsigned k = rn > 512 ? rn - 512 : 0; k < rn; k++)
+                  fprintf(stderr, "[wild] %08x sp %08x rp %08x\n", ring[k % 512][0], ring[k % 512][1], ring[k % 512][2]);
+          }
+          ring[rn % 512][0] = pc; ring[rn % 512][1] = r[15]; ring[rn % 512][2] = env->rp; rn++;
+      } }
+    /* FRN_PC_LOG=<log2 interval>: print pc every 2^n instructions (poor man's sampler). */
+    { static int pcl = -2; static uint64_t pcn;
+      if (pcl == -2) { const char *e = getenv("FRN_PC_LOG"); pcl = e ? atoi(e) : -1; }
+      if (pcl >= 0 && ((++pcn) & ((1ull << pcl) - 1)) == 0) fprintf(stderr, "[pc] %08x rp=%08x\n", pc, r[15]); }
     /* Full execution + memory trace (windowed). */
     frn_ft_init();
     frn_ic++;   /* always: also the reload-timer time base (frn_tmr_*); was counted only under FRN_FT */

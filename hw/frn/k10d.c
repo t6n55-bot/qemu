@@ -342,8 +342,17 @@ static uint8_t frn_p67[0x1000];
  * card. */
 static uint8_t frn_sd_present_bits(void)
 {
-    static int st = -1;
+    static int st = -1; static int64_t t0 = -1, eject_ms = -2;
     if (st < 0) st = k10d_sd_present() ? 2 : getenv("FRN_SD_PRESENT") ? 1 : 0;
+    /* FRN_SD_EJECT_MS=n: the card is "pulled" n ms (real time) after the first poll. The boot-block
+     * recovery loader waits for card inserted (bit 16) to clear (">>> EJECT SD CARD <<<")
+     * before it runs the flasher. */
+    if (eject_ms == -2) { const char *e = getenv("FRN_SD_EJECT_MS"); eject_ms = e ? atoi(e) : -1; }
+    if (eject_ms >= 0 && st == 2) {
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        if (t0 < 0) t0 = now;
+        if (now - t0 >= eject_ms) return 0xf2;
+    }
     return st == 2 ? 0xff : st == 1 ? 0xf7 : 0xf2;
 }
 
@@ -380,6 +389,7 @@ static uint64_t frn_p67_read(void *opaque, hwaddr off, unsigned size)
         fprintf(stderr, "[p67rd] off 0x%03x sz%u = 0x%0*llx\n",
                 (unsigned)off, size, size * 2, (unsigned long long)rv);
     }
+    if (off <= 0x25 && off + size > 0x25) frn_p67[0x25] = frn_sd_present_bits();
     if (off <= 0x31 && off + size > 0x30) {
         static uint32_t frame;
         frame++;
@@ -578,6 +588,53 @@ static const MemoryRegionOps frn_sdcard_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * Boot-block recovery strap inputs, 0x50000106 / 0x50000107 (read only by the boot block at
+ * 0x100F08A8 / 0x100F08C4; the application never reads them). The boot-block SD recovery
+ * loader needs 0x50000107 bit 6 LOW and 0x50000106 bit 3 HIGH. What drives them on the real
+ * board is unknown. Default here = straps NOT asserted (0x106 = 0x00, 0x107 = 0x40), so a
+ * normal boot behaves as before. FRN_RECOVERY_STRAPS=1 asserts them. Writes are ignored.
+ */
+static uint8_t frn_port_mem[0x10];
+static int frn_port_log(void) { static int on = -1; if (on < 0) on = getenv("FRN_LOG_PORTS") ? 1 : 0; return on; }
+static uint64_t frn_strap_read(void *opaque, hwaddr off, unsigned size)
+{
+    /* FRN_STRAP_BITS="3","6","36": assert only those straps (3 = 0x106 bit3 HIGH, 6 = 0x107 bit6 LOW) */
+    static int s3 = -1, s6 = -1;
+    if (s3 < 0) {
+        const char *e = getenv("FRN_STRAP_BITS");
+        if (!e && getenv("FRN_RECOVERY_STRAPS")) e = "36";
+        s3 = e && strchr(e, '3') ? 1 : 0; s6 = e && strchr(e, '6') ? 1 : 0;
+    }
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; i++) {
+        unsigned a = (off + i) & 0xf;
+        uint8_t b = frn_port_mem[a];
+        if (a == 6) b = s3 ? (b | 0x08) : (b & ~0x08);
+        if (a == 7) b = s6 ? (b & ~0x40) : (b | 0x40);
+        v = (v << 8) | b;
+    }
+    if (frn_port_log() || getenv("FRN_LOG_STRAPS"))
+        fprintf(stderr, "[port] rd 0x%08x sz%u = 0x%0*x pc 0x%08x\n",
+                (unsigned)(0x50000100 + off), size, size * 2, (unsigned)v, frn_cur_pc());
+    return v;
+}
+static void frn_strap_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++)
+        frn_port_mem[(off + i) & 0xf] = (val >> (8 * (size - 1 - i))) & 0xff;
+    if (frn_port_log())
+        fprintf(stderr, "[port] wr 0x%08x sz%u = 0x%0*x pc 0x%08x\n",
+                (unsigned)(0x50000100 + off), size, size * 2, (unsigned)val, frn_cur_pc());
+}
+static const MemoryRegionOps frn_strap_ops = {
+    .read = frn_strap_read,
+    .write = frn_strap_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 /* K10D memory map (from fremu.py / RE) */
 #define K10D_ROM_BASE   0x10000000
 #define K10D_ROM_SIZE   0x01000000      /* 16 MiB window (firmware ~8.4 MiB) */
@@ -724,6 +781,9 @@ static void k10d_init(MachineState *machine)
     MemoryRegion *blk50 = g_new(MemoryRegion, 1);
     memory_region_init_ram(blk50, NULL, "k10d.blk50", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x50000000, blk50);
+    MemoryRegion *strap = g_new(MemoryRegion, 1);
+    memory_region_init_io(strap, NULL, &frn_strap_ops, NULL, "frn.ports", 0x10);
+    memory_region_add_subregion_overlap(sysmem, 0x50000100, strap, 1);
     MemoryRegion *blk66 = g_new(MemoryRegion, 1);
     memory_region_init_ram(blk66, NULL, "k10d.blk66", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x66000000, blk66);
@@ -776,7 +836,9 @@ static void k10d_init(MachineState *machine)
     k10d_host_sdram = memory_region_get_ram_ptr(sdram);
     k10d_host_wram = memory_region_get_ram_ptr(wram);
 
-    cpu->env.pc = K10D_ENTRY;
+    /* FRN_ENTRY=hex: start elsewhere, e.g. 0x100F0000 = the boot block (reset path). */
+    cpu->env.pc = getenv("FRN_ENTRY") ? (uint32_t)strtoul(getenv("FRN_ENTRY"), NULL, 16)
+                                      : K10D_ENTRY;
     cpu->env.regs[15] = K10D_SP;
     
     /* Framebuffer dump timer: FRN_FB_DUMP=/tmp/screen.ppm */

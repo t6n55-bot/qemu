@@ -73,6 +73,10 @@ static char st_pre[16]; static int st_pn, st_pi;     /* sent after POST, before 
 static uint8_t st_tx[MAXMSG + 2]; static int st_txlen;
 static uint8_t st_last_status[8]; static int st_last_status_len;
 static FILE *st_out;
+/* control-CPU flash store (FRN_CPU_FLASH, see k10d_cpucom_cf_arm_read) */
+static uint8_t cf_mem[0x40000];
+static uint32_t cf_w, cf_stored;
+static int cf_txn_f0, cf_read_armed, cf_reading, st_ntx;
 static int st_attn_sent, st_a_sent, st_post_done, st_a_count;  /* POST = Cmd 0x04 handshake */           /* attention edge delivered for the current backlog */
 
 static int letter_size(char c)
@@ -107,6 +111,78 @@ static void build_status(char c, Msg *m)
         if (!j) break;
         m->b[2 + k++] = (uint8_t)strtoul(hb, NULL, 16);
     }
+}
+
+
+/* Mode-1 (service updater) query. poll_and_query_object_state 0x104688b8 does a Cmd 0x00 read
+ * (out_size 0) and accepts the reply only if resp0 == 'N' (the in_size is not checked); the
+ * payload (in_size bytes, NOT capped: see the length note below) is copied to updater ctx+0x205.
+ * The only consumer found is the "CURRENT VER." screen 0x104694cc: payload bytes 0..3
+ * (accessors 0x1046773e/4a/7a/86 = index 0..3). Default length 8, rest 0.
+ * Opt-in because it must pre-empt every Cmd 0x00 read (a normal boot would get 'N' instead
+ * of its status messages): FRN_DSP_N=<hex payload> or FRN_DSP_N=1 for the defaults. */
+/* FRN_DSP_N_GATE=1: answer 'N' only while the updater's query function is running.
+ * op_helper.c arms the gate at pc 0x104688b8 (poll_and_query_object_state entry) and
+ * disarms it when pc reaches that call's return address; at most one 'N' per arm.
+ * Every other Cmd 0x00 read (normal status traffic) never sees 'N'. */
+static int n_armed, n_given;
+void k10d_cpucom_n_arm(int on);
+void k10d_cpucom_n_arm(int on)
+{
+    if (on) { n_armed = 1; n_given = 0; }
+    else n_armed = 0;
+    fprintf(stderr, "[dsp] 'N' gate %s\n", on ? "armed (updater query entered)" : "disarmed (query returned)");
+}
+
+static int build_n(Msg *m)
+{
+    const char *s = getenv("FRN_DSP_N");
+    if (!s || !*s || *s == '0') return 0;
+    static int gate = -1;
+    if (gate < 0) gate = getenv("FRN_DSP_N_GATE") != NULL;
+    if (gate) {
+        if (!n_armed) return 0;
+        if (n_given) { fprintf(stderr, "[dsp] extra Cmd 0x00 while 'N' gate armed: not answered with 'N'\n"); return 0; }
+        n_given = 1;
+        fprintf(stderr, "[dsp] 'N' delivered through gate\n");
+        goto build;
+    }
+    /* The updater asks once, but the normal CPUCOM task also issues Cmd 0x00 reads: answer only
+     * the first FRN_DSP_N_COUNT (default 1) of them. */
+    static int sent = -1, limit = 1, skip = 0, seen = 0;
+    if (sent < 0) {
+        const char *c = getenv("FRN_DSP_N_COUNT"); if (c) limit = atoi(c);
+        c = getenv("FRN_DSP_N_SKIP"); if (c) skip = atoi(c);   /* leave the first <skip> reads alone */
+        sent = 0;
+    }
+    if (seen++ < skip) return 0;
+    if (sent >= limit) return 0;
+    sent++;
+build:
+    /* Payload length. The query copies in_size bytes (copy_bytes_unaligned 0x1046782a, count =
+     * its 4th argument = in_size; the 0x4e argument is NOT a bound) from ctx+4 to ctx+0x205, so
+     * any length > 0x2f overwrites ctx+0x234.. (mode-1 pin object 0x234, 0x238, CPUCOM channel
+     * pointers 0x240/0x244). A 0x4e reply zeroed the channel pointers and the control-CPU window
+     * (FUN_104689e0 -> FUN_10465d1c(NULL, 0xf0, ...)) then called through address 0. Default 8 =
+     * the size the settings manager registers for 'N' (table 0x105a5e06); FRN_DSP_N_LEN overrides. */
+    static int nlen = -1;
+    if (nlen < 0) { const char *l = getenv("FRN_DSP_N_LEN"); nlen = l ? (int)strtol(l, NULL, 0) : 8;
+                    if (nlen < 4) nlen = 4; if (nlen > 0x4e) nlen = 0x4e; }
+    memset(m, 0, sizeof *m);
+    m->b[0] = 'N'; m->b[1] = (uint8_t)nlen; m->len = 2 + nlen;
+    static const uint8_t defv[4] = { 0x01, 0x62, 0x01, 0x62 };   /* arbitrary: shown as version digits */
+    memcpy(m->b + 2, defv, sizeof defv);
+    if (strcmp(s, "1")) {
+        int k = 0;
+        while (*s && k < nlen) {
+            while (*s == ' ' || *s == ',') s++;
+            char hb[3] = {0}; int j = 0;
+            while (j < 2 && isxdigit((unsigned char)*s)) hb[j++] = *s++;
+            if (!j) break;
+            m->b[2 + k++] = (uint8_t)strtoul(hb, NULL, 16);
+        }
+    }
+    return 1;
 }
 
 /* Timed status messages (FRN_KEYS): "<M insns>:<letter>[:<hex payload>];..." — at that
@@ -265,6 +341,8 @@ void k10d_cpucom_txn_start(FILE *out)
             }
         st_attn_sent = 0;
     }
+    if (cf_reading) { fprintf(stderr, "[cpuflash] read-back transaction ended after %d bytes\n", st_pos); cf_reading = 0; cf_w = sizeof cf_mem; }
+    cf_txn_f0 = 0; st_ntx = 0;
     st_txlen = 0; st_pos = 0; st_cmd = -1;
     st_attn_sent = 0;              /* a transaction happened: may signal again if still pending */
 }
@@ -297,9 +375,41 @@ int k10d_cpucom_attention(void)
     return 1;
 }
 
+/* Control-CPU program flash (FRN_CPU_FLASH=1). The mode-1 / B updater's control-CPU window
+ * (FUN_1046851a -> loop_process_blocks_with_checks) writes the 256 KB CPU image as 32 SPI
+ * transactions "F0 + 0x2000 data bytes" (execute_multi_byte_transfer 0x10465d1c), then reads it
+ * back with read_bytes_via_transfer_loop 0x10465e16(chan, 0xf0, buf+0x840000, 0x40000): one
+ * transaction in which the main CPU clocks out 00 bytes and expects RX byte 0 == 0xF0, then the
+ * data; compare_two_sram_blocks needs it identical to what was written. This model stores the
+ * written bytes and replays them; op_helper.c arms the read at pc 0x10465e16 when r5 == 0xf0.
+ * Nothing about the real chip's programming (erase, timing, verify) is modelled. */
+void k10d_cpucom_cf_arm_read(void);
+void k10d_cpucom_cf_arm_read(void)
+{
+    cf_read_armed = 1;
+    fprintf(stderr, "[cpuflash] read-back armed (%u bytes stored this window)\n", cf_stored);
+    const char *sv = getenv("FRN_CPU_FLASH_SAVE");
+    if (sv) { FILE *f = fopen(sv, "wb"); if (f) { fwrite(cf_mem, 1, sizeof cf_mem, f); fclose(f);
+              fprintf(stderr, "[cpuflash] stored image saved to %s\n", sv); } }
+}
+static int cf_on(void)
+{
+    static int on = -1; if (on < 0) on = getenv("FRN_CPU_FLASH") != NULL;
+    return on;
+}
+
 void k10d_cpucom_tx(uint8_t v)
 {
     if (st_txlen < (int)sizeof st_tx) st_tx[st_txlen++] = v;
+    if (cf_on()) {
+        if (st_ntx == 0 && v == 0xf0 && !cf_reading) {
+            cf_txn_f0 = 1;
+            if (cf_w >= sizeof cf_mem) { cf_w = 0; cf_stored = 0; }   /* a new window */
+        } else if (st_ntx > 0 && cf_txn_f0) {
+            cf_mem[cf_w++ % sizeof cf_mem] = v; cf_stored++;
+        }
+    }
+    st_ntx++;
 }
 
 /* The RX byte for position st_pos. The reply is chosen when byte 0 is read; by then
@@ -307,6 +417,12 @@ void k10d_cpucom_tx(uint8_t v)
 uint8_t k10d_cpucom_rx(FILE *out)
 {
     if (!st_init) init(out);
+    if (cf_on() && st_pos == 0 && cf_read_armed) { cf_read_armed = 0; cf_reading = 1; }
+    if (cf_reading) {
+        uint8_t b = st_pos == 0 ? 0xf0 : cf_mem[(st_pos - 1) % sizeof cf_mem];
+        st_pos++;
+        return b;
+    }
     if (st_pos == 0) {
         st_cmd = st_txlen > 0 ? st_tx[0] : 0xff;
         memset(&st_cur, 0, sizeof st_cur);
@@ -314,7 +430,8 @@ uint8_t k10d_cpucom_rx(FILE *out)
             /* Cmd 0x00 = the main CPU reading the message we signalled (vector 31);
              * Cmd 0x01 = its status poll. Either carries our next status message. 'A' is
              * repeated on polls until the main CPU acknowledges it (bit 0x20). */
-            if (st_post_done && st_pi < st_pn) build_status(st_pre[st_pi++], &st_cur);
+            if (st_cmd == 0x00 && build_n(&st_cur)) { }
+            else if (st_post_done && st_pi < st_pn) build_status(st_pre[st_pi++], &st_cur);
             else if (st_post_done && !st_acked_a && st_a_count < 2 && (st_cmd == 0x01 || !st_a_sent)) {
                 build_status('A', &st_cur); st_a_sent = 1;
                 if (++st_a_count >= 2) st_acked_a = 1;     /* 'A' at most twice (boot needed a second) */

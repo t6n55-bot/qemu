@@ -89,7 +89,7 @@ int k10d_flash_write(CPUFRNState *e, uint32_t a, uint32_t v, int size)
         if ((d & 0xff) == 0x30) {                                    /* sector erase */
             uint32_t len, s = sector_of(a, &len);
             for (uint32_t i = 0; i < len; i++) cpu_stb_data(e, s + i, 0xff);
-            dirty = 1; flog("sector erase", s, len);
+            dirty = 1; fprintf(stderr, "[flash] sector erase @0x%08x 0x%x\n", s, len);
         } else if (off == 0xaaa && (d & 0xff) == 0x10) {
             flog("chip erase REFUSED", a, d);
         }
